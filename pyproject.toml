@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "catena"
+version = "0.1.0"
+description = "Dependency-Aware Stateful Sequence Generation & Semantic Defect Localization"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Vaaheesan S" }]
+dependencies = [
+  "typer",
+  "httpx",
+  "networkx",
+  "pydantic",
+  "pydantic-settings",
+  "pyyaml",
+  "sentence-transformers",
+  "fastapi",
+  "uvicorn",
+  "websockets",
+  "pytest",
+  "schemathesis",
+]
+
+[project.scripts]
+catena = "catena.cli:app"
+
+[tool.setuptools]
+packages = ["catena"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -9,3 +9,12 @@ targets:
     buggy_cmd: "docker run --rm -p 8000:8000 example-service:buggy"
     patched_cmd: "docker run --rm -p 8000:8000 example-service:patched"
     reset_cmd: "curl -sS -X POST http://127.0.0.1:8000/__reset"   # restore clean state
+
+  # Runnable demo (see docs/architecture.md): PUT returns 200 but drops the update in buggy mode.
+  - name: demo-items
+    bug_id: demo-1
+    spec_path: benchmark/specs/example-service/openapi.yaml
+    base_url: http://127.0.0.1:8000
+    buggy_cmd: "python benchmark/demo_buggy_api.py --mode buggy --port 8000"
+    patched_cmd: "python benchmark/demo_buggy_api.py --mode patched --port 8000"
+    reset_cmd: ""

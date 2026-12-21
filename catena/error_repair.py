@@ -4,6 +4,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
+import os
 import re
 from pathlib import Path
 from typing import Any, Callable
@@ -15,6 +17,8 @@ from .mutators import generate
 from .spec_parser import Operation
 
 SLM = Callable[[str], str]
+log = logging.getLogger(__name__)
+CACHE_VERSION = "v2"  # bump to invalidate every cached SLM patch
 
 _ENUM = re.compile(r"(?:one of|must be|expected|allowed(?: values)?)[^\[\{(]*[\[\{(]([^\]\})]+)[\]\})]", re.I)
 _MIN = re.compile(r"(?:>=|greater than or equal to|at least|minimum|min(?:imum)? (?:length|value)?)\D{0,12}?(-?\d+)", re.I)
@@ -121,6 +125,10 @@ class RepairEngine:
         st = self.settings
         if slm is None and st.slm_enabled and st.slm_base_url and st.slm_model:
             slm = http_slm(st.slm_base_url, st.slm_model, st.slm_api_key)
+        if slm is None and st.slm_enabled and not (st.slm_base_url and st.slm_model):
+            missing = [n for n, v in (("slm_base_url", st.slm_base_url), ("slm_model", st.slm_model)) if not v]
+            log.warning("slm_enabled=True but %s not set (CATENA_%s); SLM repair disabled, using rules only",
+                        " and ".join(missing), " / CATENA_".join(m.upper() for m in missing))
         self.slm = slm
         self.slm_calls = 0
         self.spent: dict[str, int] = {}  # op_id -> SLM calls used (cap: slm_endpoint_budget)
@@ -133,22 +141,39 @@ class RepairEngine:
         cleaned = re.sub(r"\s+", " ", text).strip().lower()
         return f"{status}:{cleaned}"
 
-    def _key(self, op_id: str, sig: str) -> str:
-        return hashlib.sha256((op_id + sig).encode()).hexdigest()
+    @staticmethod
+    def _key(op: Operation, sig: str) -> str:
+        """Per op, method, path, request schema and error, so patches do not leak across specs."""
+        schema = json.dumps(op.request_schema, sort_keys=True, default=str)
+        parts = (CACHE_VERSION, op.op_id, op.method, op.path, schema, sig)
+        return hashlib.sha256("\0".join(parts).encode()).hexdigest()
 
     def _cache_get(self, key: str) -> dict | None:
+        """Cached patch, or None on a miss or any unreadable/invalid entry."""
         if key in self._mem:
             return self._mem[key]
-        f = self._dir / f"{key}.json"
-        if f.exists():
-            self._mem[key] = json.loads(f.read_text())
-            return self._mem[key]
-        return None
+        try:
+            patch = json.loads((self._dir / f"{key}.json").read_text())
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as e:  # unreadable or corrupt: a miss; rewritten on the next success
+            log.warning("ignoring bad SLM cache entry %s: %s", key[:12], e)
+            return None
+        if not isinstance(patch, dict):
+            log.warning("ignoring bad SLM cache entry %s: not a JSON object", key[:12])
+            return None
+        self._mem[key] = patch
+        return patch
 
     def _cache_put(self, key: str, patch: dict) -> None:
         self._mem[key] = patch
-        self._dir.mkdir(parents=True, exist_ok=True)
-        (self._dir / f"{key}.json").write_text(json.dumps(patch))
+        try:
+            self._dir.mkdir(parents=True, exist_ok=True)
+            tmp = self._dir / f"{key}.json.tmp"
+            tmp.write_text(json.dumps(patch))
+            os.replace(tmp, self._dir / f"{key}.json")  # atomic: no half-written entries
+        except OSError as e:  # keep the in-memory copy; persistence is best effort
+            log.warning("could not write SLM cache entry %s: %s", key[:12], e)
 
     def repair(self, op: Operation, body: Any, status: int, error: Any) -> dict | None:
         if status not in (400, 422):
@@ -158,7 +183,7 @@ class RepairEngine:
             return fixed
         if not self.settings.slm_enabled or self.slm is None:
             return None
-        key = self._key(op.op_id, self.err_sig(status, error))
+        key = self._key(op, self.err_sig(status, error))
         patch = self._cache_get(key)
         if patch is None:
             prompt = json.dumps({"task": "Return ONLY a JSON object of fields to set so the request passes validation.",

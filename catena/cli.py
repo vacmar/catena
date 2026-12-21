@@ -23,12 +23,20 @@ def fuzz(spec: str = typer.Option(None), target: str = typer.Option(None),
          semantic: bool = typer.Option(True, help="Use MiniLM semantic edges"),
          dry_run: bool = typer.Option(False, help="Only print the graph"),
          mutate: bool = typer.Option(True, help="Run mutation and out-of-order variants"),
+         seeds: str = typer.Option(None, help="Comma-separated seeds, e.g. 1,2,3"),
+         budget: float = typer.Option(None, help="Time budget in seconds"),
+         run_id: str = typer.Option(None, "--run-id", help="Output dir name under runs/"),
          token_a: str = typer.Option(None, "--token-a", envvar="CATENA_TOKEN_A", help="Bearer token, user A"),
          token_b: str = typer.Option(None, "--token-b", envvar="CATENA_TOKEN_B", help="Bearer token, user B (enables cross-user swap)")):
     """Build the dependency graph, then run ordered sequences against the target."""
     from .fuzz_core import run_fuzz
 
     s = _settings(spec, target)
+    if seeds:
+        try:
+            s.seeds = [int(x) for x in seeds.split(",") if x.strip()]
+        except ValueError:
+            raise typer.BadParameter("seeds must be comma-separated integers")
     g = DependencyGraph(parse_file(s.spec_path), use_semantic=semantic)
     for a, b, d in g.graph.edges(data=True):
         typer.echo(f"{a} -> {b} [{d['kind']}]")
@@ -36,7 +44,7 @@ def fuzz(spec: str = typer.Option(None), target: str = typer.Option(None),
     if dry_run:
         return
     tokens = {k: v for k, v in (("a", token_a), ("b", token_b)) if v}
-    out, recs, findings = run_fuzz(s, g, mutate=mutate, tokens=tokens or None)
+    out, recs, findings = run_fuzz(s, g, mutate=mutate, budget_s=budget, run_id=run_id, tokens=tokens or None)
     typer.echo(f"{len(recs)} requests, {len(findings)} findings -> {out}")
 
 

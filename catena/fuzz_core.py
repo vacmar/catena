@@ -41,6 +41,7 @@ def run_fuzz(s: Settings, g: DependencyGraph, mutate: bool = True, budget_s: flo
     out = Path(s.runs_dir) / run_id
     out.mkdir(parents=True, exist_ok=True)
     recs: list[TraceRecord] = []
+    (out / "graph.json").write_text(json.dumps(graph_dict(g), indent=2))  # static graph for live views
     fh = open(out / "traces.jsonl", "w", buffering=1)
 
     def sink(r: TraceRecord) -> None:
@@ -63,11 +64,13 @@ def run_fuzz(s: Settings, g: DependencyGraph, mutate: bool = True, budget_s: flo
     async def main() -> None:
         await asyncio.wait_for(go(), budget_s)
 
-    t0, timed_out = time.time(), False
+    t0, timed_out, stopped = time.time(), False, False
     try:
         asyncio.run(main())
     except asyncio.TimeoutError:
         timed_out = True
+    except KeyboardInterrupt:  # SIGINT from `stop`: keep partial results
+        stopped = True
     finally:
         fh.close()
     findings = run_oracles(recs, g.ops)
@@ -79,6 +82,6 @@ def run_fuzz(s: Settings, g: DependencyGraph, mutate: bool = True, budget_s: flo
         "run_id": run_id, "target": s.target_url, "spec": s.spec_path, "seeds": s.seeds, "requests": len(recs),
         "errors": sum(1 for r in recs if r.status is None), "findings": len(findings),
         "by_layer": by("layer"), "by_severity": by("severity"), "reproducers": repros,
-        "budget_s": budget_s, "timed_out": timed_out, "duration_s": round(time.time() - t0, 3),
+        "budget_s": budget_s, "timed_out": timed_out, "stopped": stopped, "duration_s": round(time.time() - t0, 3),
         "note": "trace_indices are 0-based line numbers in traces.jsonl"}, indent=2))
     return out, recs, findings

@@ -20,6 +20,8 @@ class Operation(BaseModel):
     request_schema: dict[str, Any] | None = None
     response_schemas: dict[str, dict[str, Any]] = Field(default_factory=dict)
     security: list[dict[str, list[str]]] = Field(default_factory=list)
+    response_codes: list[str] = Field(default_factory=list)
+    response_content_types: dict[str, list[str]] = Field(default_factory=dict)
 
 
 def load_spec(path: str | Path) -> dict[str, Any]:
@@ -68,13 +70,20 @@ def parse_spec(spec: dict[str, Any]) -> list[Operation]:
                 req = media.get("schema")
 
             resp: dict[str, dict[str, Any]] = {}
+            codes: list[str] = []
+            ctypes: dict[str, list[str]] = {}
             for code, r in (op.get("responses") or {}).items():
+                codes.append(str(code))
                 if v2:
                     schema = r.get("schema")
+                    if schema:
+                        ctypes[str(code)] = list(op.get("produces") or spec.get("produces") or [])
                 else:
                     content = r.get("content", {})
                     media = content.get("application/json") or next(iter(content.values()), {})
                     schema = media.get("schema")
+                    if content:
+                        ctypes[str(code)] = list(content)
                 if schema:
                     resp[str(code)] = schema
 
@@ -89,6 +98,8 @@ def parse_spec(spec: dict[str, Any]) -> list[Operation]:
                     request_schema=req,
                     response_schemas=resp,
                     security=op.get("security", global_sec),
+                    response_codes=codes,
+                    response_content_types=ctypes,
                 )
             )
     return ops

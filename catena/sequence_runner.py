@@ -10,7 +10,7 @@ import httpx
 import networkx as nx
 from pydantic import BaseModel
 
-from .dependency_graph import DependencyGraph
+from .dependency_graph import DependencyGraph, _resource
 from .error_repair import RepairEngine
 from .mutators import cross_user_headers, generate, mutate_body
 from .resource_pool import ResourcePool
@@ -31,6 +31,7 @@ class TraceRecord(BaseModel):
     repaired: bool = False
     mutation: str | None = None
     elapsed_ms: float = 0.0
+    resp_content_type: str | None = None
 
 
 def plan_sequences(graph: DependencyGraph, seeds: list[int]) -> list[list[str]]:
@@ -77,12 +78,13 @@ class SequenceRunner:
             url = op.path
             for k, v in req["path_params"].items():
                 url = url.replace("{" + k + "}", quote(str(v), safe=""))
-            t0, status, resp, err = time.perf_counter(), None, None, None
+            t0, status, resp, err, ctype = time.perf_counter(), None, None, None, None
             try:
                 r = await self.client.request(op.method, url, params=req["query"] or None,
                                               json=req["body"] if req["body"] is not None else None,
                                               headers=req["headers"])
                 status = r.status_code
+                ctype = r.headers.get("content-type")
                 try:
                     resp = r.json()
                 except ValueError:
@@ -92,7 +94,8 @@ class SequenceRunner:
             self.step += 1
             recs.append(TraceRecord(step=self.step, user=user, op_id=op_id, method=op.method, url=url,
                                     request=req, status=status, response=resp, error=err, repaired=repaired,
-                                    mutation=mutation, elapsed_ms=(time.perf_counter() - t0) * 1000))
+                                    mutation=mutation, elapsed_ms=(time.perf_counter() - t0) * 1000,
+                                    resp_content_type=ctype))
             if status is None:
                 break
             if 200 <= status < 300:
@@ -125,4 +128,20 @@ class SequenceRunner:
         hdrs = cross_user_headers(self.pool, user)
         if hdrs:
             recs += await self._call(last, {**base, "headers": hdrs}, user, mutation="cross_user_token", repair=False)
+        return recs
+
+    async def run_filters(self, user: str = "default") -> list[TraceRecord]:
+        """For collection GETs: send unfiltered, then filtered by a pooled field value."""
+        recs: list[TraceRecord] = []
+        for op in self.graph.ops.values():
+            if op.method != "GET" or op.path_params or not op.query_params:
+                continue
+            payloads = self.pool.payloads.get(_resource(op.path)) or []
+            if not payloads:
+                continue
+            for p in op.query_params:
+                if p in payloads[-1] and isinstance(payloads[-1][p], (str, int)):
+                    base = self.build_request(op.op_id, user)
+                    recs += await self._call(op.op_id, base, user, repair=False)
+                    recs += await self._call(op.op_id, {**base, "query": {p: payloads[-1][p]}}, user, repair=False)
         return recs

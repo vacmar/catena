@@ -11,3 +11,4 @@ node_modules/
 runs/*.db
 .env
 runs/
+.schemathesis/

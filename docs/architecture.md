@@ -76,7 +76,7 @@ catena replay --bug-id demo-1 --run <run_id>
 # -> <fingerprint>  {'buggy': 'fail', 'patched': 'pass'}  TP
 
 # 3. optional: benchmark against Schemathesis
-catena bench --bug-id demo-1 --budget 30
+catena bench --budget 30
 
 # 4. view it in the UI
 catena serve &                                 # API on 127.0.0.1:8080

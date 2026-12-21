@@ -67,10 +67,13 @@ def create_app(runs_dir: str | Path = "runs", cors_origins: list[str] | None = N
             raise HTTPException(404, "run not found")
         return root / run_id
 
-    def read_json(run_id: str, name: str):
+    def read_json(run_id: str, name: str, default=None):
+        """Parsed JSON file. A missing file is 404 unless `default` is given (run exists, file not written yet)."""
         f = run_path(run_id) / name
         if not f.exists():
-            raise HTTPException(404, f"{name} not found")
+            if default is None:
+                raise HTTPException(404, f"{name} not found")
+            return default
         return json.loads(f.read_text())
 
     def running(run_id: str) -> bool:
@@ -121,11 +124,11 @@ def create_app(runs_dir: str | Path = "runs", cors_origins: list[str] | None = N
 
     @api.get("/runs/{run_id}/findings")
     def findings(run_id: str):
-        return read_json(run_id, "findings.json")
+        return read_json(run_id, "findings.json", [])  # [] until the run writes results
 
     @api.get("/runs/{run_id}/graph")
     def graph(run_id: str):
-        return read_json(run_id, "graph.json")
+        return read_json(run_id, "graph.json", {"nodes": [], "edges": []})  # empty until the run starts
 
     @api.get("/runs/{run_id}/findings/{fingerprint}/repro")
     def repro(run_id: str, fingerprint: str):

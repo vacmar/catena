@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Charts from "@/components/Charts";
 import ControlBar from "@/components/ControlBar";
 import FindingCards from "@/components/FindingCards";
@@ -8,6 +8,9 @@ import RunList from "@/components/RunList";
 import { API, getBench, getFindings, getGraph, getReplay, listRuns } from "@/lib/api";
 import { useRunStream } from "@/hooks/useRunStream";
 import type { Bench, Finding, GraphData, Replay, RunInfo } from "@/lib/types";
+
+const POLL_FAST = 2000;
+const POLL_MAX = 30000;
 
 export default function Page() {
   const [runs, setRuns] = useState<RunInfo[]>([]);
@@ -19,31 +22,66 @@ export default function Page() {
   const [apiErr, setApiErr] = useState<string | null>(null);
   const stream = useRunStream(runId);
 
-  const refresh = useCallback(async () => {
+  // /runs polling: 2s while any run is running, otherwise back off 2s -> 30s. Paused while the tab is hidden.
+  const delay = useRef(POLL_FAST);
+  const refresh = useCallback(async (reset = false) => {
+    if (reset) delay.current = POLL_FAST;
     try {
       const r = await listRuns();
       setRuns(r);
       setApiErr(null);
       setRunId((cur) => cur ?? r[0]?.run_id ?? null);
+      delay.current = r.some((x) => x.running) ? POLL_FAST : Math.min(delay.current * 2, POLL_MAX);
     } catch (e) {
       setApiErr((e as Error).message);
+      delay.current = Math.min(delay.current * 2, POLL_MAX);
     }
   }, []);
 
   useEffect(() => {
-    refresh();
-    const t = setInterval(refresh, 3000);
-    return () => clearInterval(t);
+    let stop = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = async () => {
+      if (!document.hidden) await refresh();
+      if (!stop) timer = setTimeout(tick, delay.current);
+    };
+    const onVisible = () => { if (!document.hidden) refresh(true); };
+    tick();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      stop = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [refresh]);
 
   useEffect(() => {
     getBench().then((b) => setBench(b[0] ?? null)).catch(() => setBench(null));
   }, []);
 
-  // graph: load at selection, reload on completion (adds runtime edges)
+  // graph: the server returns an empty graph until the run writes it, so retry a few times with backoff
+  // (no polling after that), and reload once on completion to pick up runtime edges.
   useEffect(() => {
     if (!runId) return setGraph(null);
-    getGraph(runId).then(setGraph).catch(() => setGraph(null));
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let attempt = 0;
+    const load = () =>
+      getGraph(runId)
+        .then((g) => {
+          if (cancelled) return;
+          setGraph(g);
+          if (g.nodes.length === 0) retry();
+        })
+        .catch(() => !cancelled && retry());
+    const retry = () => {
+      if (attempt < 6) timer = setTimeout(load, Math.min(500 * 2 ** attempt++, 8000));
+    };
+    load();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [runId, stream.done]);
 
   useEffect(() => {
@@ -82,8 +120,8 @@ export default function Page() {
       <ControlBar
         activeRunId={runId}
         running={!!current?.running}
-        onStarted={(id) => { setRunId(id); refresh(); }}
-        onChanged={refresh}
+        onStarted={(id) => { setRunId(id); refresh(true); }}
+        onChanged={() => refresh(true)}
       />
 
       <div className="grid gap-4 lg:grid-cols-[250px_1fr]">

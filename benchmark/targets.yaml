@@ -1,15 +1,8 @@
-# Template for Defects4REST targets. Replace the example entry; one entry per bug.
+# Defects4REST-style targets, one entry per bug. Add real entries below the demo.
 # Commands run through the shell (trusted local config). *_cmd must start the service
 # in the foreground; it is stopped by signalling its process group.
+# Fields: name, bug_id, spec_path, base_url, buggy_cmd, patched_cmd, reset_cmd (restores clean state; may be "").
 targets:
-  - name: example-service          # service name
-    bug_id: example-1              # Defects4REST bug id
-    spec_path: benchmark/specs/example-service/openapi.yaml
-    base_url: http://127.0.0.1:8000
-    buggy_cmd: "docker run --rm -p 8000:8000 example-service:buggy"
-    patched_cmd: "docker run --rm -p 8000:8000 example-service:patched"
-    reset_cmd: "curl -sS -X POST http://127.0.0.1:8000/__reset"   # restore clean state
-
   # Runnable demo (see docs/architecture.md): PUT returns 200 but drops the update in buggy mode.
   - name: demo-items
     bug_id: demo-1

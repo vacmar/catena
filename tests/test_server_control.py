@@ -81,6 +81,10 @@ def test_replay_bench_and_cors(tmp_path):
     (tmp_path / "bench-1").mkdir()
     (tmp_path / "bench-1" / "comparison.json").write_text('{"targets": []}')
     c = TestClient(create_app(tmp_path))
+    # run exists but has not written graph/findings yet: 200 with empty data, not 404
+    assert c.get("/runs/r1/graph").json() == {"nodes": [], "edges": []}
+    assert c.get("/runs/r1/findings").json() == []
+    assert c.get("/runs/missing/graph").status_code == 404 and c.get("/runs/missing/findings").status_code == 404
     assert c.get("/runs/r1/replay").json() == {"fp1": {"buggy": "fail", "patched": "pass", "verdict": "TP"}}
     assert [b["bench_id"] for b in c.get("/bench").json()] == ["bench-1"]
     assert [r["run_id"] for r in c.get("/runs").json()] == ["r1"]  # bench dirs excluded

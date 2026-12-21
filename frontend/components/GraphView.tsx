@@ -66,13 +66,13 @@ export default function GraphView({ graph, ops, findingOps }: Props) {
         </div>
       </header>
       <div className="h-[380px]">
-        {graph ? (
+        {graph && graph.nodes.length > 0 ? (
           <ReactFlow key={graph.nodes.map((n) => n.op_id).join("|")} nodes={nodes} edges={edges} fitView nodesConnectable={false} minZoom={0.3}>
             <Background color="#27272a" gap={20} />
             <Controls showInteractive={false} />
           </ReactFlow>
         ) : (
-          <p className="p-6 text-sm text-zinc-500">Select a run to see its graph.</p>
+          <p className="p-6 text-sm text-zinc-500">{graph ? "Waiting for the run to start." : "Select a run to see its graph."}</p>
         )}
       </div>
     </section>

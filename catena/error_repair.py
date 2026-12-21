@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
+import httpx
+
 from .config import Settings
 from .mutators import generate
 from .spec_parser import Operation
@@ -96,11 +98,32 @@ def repair_by_rules(op: Operation, body: Any, error: Any) -> dict | None:
     return new if new != body else None
 
 
+def http_slm(base_url: str, model: str, api_key: str | None = None, timeout: float = 30.0,
+             transport: httpx.BaseTransport | None = None) -> SLM:
+    """OpenAI-compatible chat-completions backend (works with Ollama's /v1 endpoint), JSON mode, temperature 0."""
+    url = base_url.rstrip("/") + "/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+    def call(prompt: str) -> str:
+        payload = {"model": model, "temperature": 0, "response_format": {"type": "json_object"},
+                   "messages": [{"role": "system", "content": "Reply with a single JSON object and nothing else."},
+                                {"role": "user", "content": prompt}]}
+        with httpx.Client(timeout=timeout, transport=transport) as c:
+            r = c.post(url, json=payload, headers=headers)
+            r.raise_for_status()
+            return r.json()["choices"][0]["message"]["content"]
+    return call
+
+
 class RepairEngine:
     def __init__(self, settings: Settings | None = None, slm: SLM | None = None):
         self.settings = settings or Settings()
+        st = self.settings
+        if slm is None and st.slm_enabled and st.slm_base_url and st.slm_model:
+            slm = http_slm(st.slm_base_url, st.slm_model, st.slm_api_key)
         self.slm = slm
         self.slm_calls = 0
+        self.spent: dict[str, int] = {}  # op_id -> SLM calls used (cap: slm_endpoint_budget)
         self._mem: dict[str, dict] = {}
         self._dir = Path(self.settings.cache_dir) / "repair"
 
@@ -141,11 +164,13 @@ class RepairEngine:
             prompt = json.dumps({"task": "Return ONLY a JSON object of fields to set so the request passes validation.",
                                  "operation": f"{op.method} {op.path}", "schema": op.request_schema,
                                  "request_body": body, "error": error}, default=str)
-            for _ in range(max(self.settings.slm_max_retries, 0)):
+            left = self.settings.slm_endpoint_budget - self.spent.get(op.op_id, 0)
+            for _ in range(max(min(self.settings.slm_max_retries, left), 0)):
                 self.slm_calls += 1
+                self.spent[op.op_id] = self.spent.get(op.op_id, 0) + 1
                 try:
                     out = json.loads(self.slm(prompt))
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, KeyError, IndexError, httpx.HTTPError):
                     continue
                 if isinstance(out, dict):
                     patch = out

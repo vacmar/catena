@@ -22,7 +22,9 @@ def _settings(spec: str | None, target: str | None) -> Settings:
 def fuzz(spec: str = typer.Option(None), target: str = typer.Option(None),
          semantic: bool = typer.Option(True, help="Use MiniLM semantic edges"),
          dry_run: bool = typer.Option(False, help="Only print the graph"),
-         mutate: bool = typer.Option(True, help="Run mutation and out-of-order variants")):
+         mutate: bool = typer.Option(True, help="Run mutation and out-of-order variants"),
+         token_a: str = typer.Option(None, "--token-a", envvar="CATENA_TOKEN_A", help="Bearer token, user A"),
+         token_b: str = typer.Option(None, "--token-b", envvar="CATENA_TOKEN_B", help="Bearer token, user B (enables cross-user swap)")):
     """Build the dependency graph, then run ordered sequences against the target."""
     from .fuzz_core import run_fuzz
 
@@ -33,7 +35,8 @@ def fuzz(spec: str = typer.Option(None), target: str = typer.Option(None),
     typer.echo("order: " + ", ".join(g.order()))
     if dry_run:
         return
-    out, recs, findings = run_fuzz(s, g, mutate=mutate)
+    tokens = {k: v for k, v in (("a", token_a), ("b", token_b)) if v}
+    out, recs, findings = run_fuzz(s, g, mutate=mutate, tokens=tokens or None)
     typer.echo(f"{len(recs)} requests, {len(findings)} findings -> {out}")
 
 

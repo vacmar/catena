@@ -35,13 +35,17 @@ class TraceRecord(BaseModel):
     t_s: float = 0.0  # seconds since runner start
 
 
+PHASE = {"POST": 0, "PUT": 1, "PATCH": 1, "GET": 2, "DELETE": 3}
+
+
 def plan_sequences(graph: DependencyGraph, seeds: list[int]) -> list[list[str]]:
-    """One random topological order per seed (deduplicated)."""
+    """Topological orders (deduplicated). The first follows CRUD phase order
+    (create, update, read, delete); the rest are seeded random orders."""
     g = graph.graph
     out: list[list[str]] = []
-    for seed in seeds:
+    for n, seed in enumerate(seeds):
         rng = random.Random(seed)
-        rank = {n: rng.random() for n in g.nodes}
+        rank = {k: (PHASE.get(graph.ops[k].method, 2), k) if n == 0 else rng.random() for k in g.nodes}
         try:
             seq = list(nx.lexicographical_topological_sort(g, key=rank.get))
         except nx.NetworkXUnfeasible:
@@ -69,6 +73,13 @@ class SequenceRunner:
             for k in body:
                 if k.lower().endswith("id") and (v := self.pool.lookup(k)) is not None:
                     body[k] = v
+        if op.method in ("PUT", "PATCH") and isinstance(body, dict):  # distinct value so persistence is observable
+            props = (op.request_schema or {}).get("properties", {})
+            for k, v in body.items():
+                ps = props.get(k, {})
+                if (isinstance(v, str) and not k.lower().endswith("id") and not {"enum", "format"} & set(ps)
+                        and len(v) + 4 <= ps.get("maxLength", 10**9)):
+                    body[k] = v + "-upd"
         return {"path_params": pp, "query": {}, "body": body, "headers": self.pool.headers_for(user)}
 
     async def _call(self, op_id: str, req: dict, user: str, mutation: str | None = None,

@@ -27,8 +27,16 @@ def graph_dict(g: DependencyGraph) -> dict:
 
 
 def run_fuzz(s: Settings, g: DependencyGraph, mutate: bool = True, budget_s: float | None = None,
-             run_id: str | None = None) -> tuple[Path, list[TraceRecord], list[Finding]]:
-    """Run sequences against s.target_url. traces.jsonl is written live; summary.json marks completion."""
+             run_id: str | None = None, tokens: dict[str, str] | None = None,
+             transport: httpx.AsyncBaseTransport | None = None) -> tuple[Path, list[TraceRecord], list[Finding]]:
+    """Run sequences against s.target_url. traces.jsonl is written live; summary.json marks completion.
+
+    tokens: {"a": ..., "b": ...} seeds the pool; requests run as the first user and, when two users
+    exist, the last op is also sent with the other user's token (cross-user swap)."""
+    pool = ResourcePool()
+    for u, tok in (tokens or {}).items():
+        pool.set_token(u, tok)
+    user = next(iter(tokens or {}), "default")
     run_id = run_id or time.strftime("%Y%m%d-%H%M%S")
     out = Path(s.runs_dir) / run_id
     out.mkdir(parents=True, exist_ok=True)
@@ -41,16 +49,16 @@ def run_fuzz(s: Settings, g: DependencyGraph, mutate: bool = True, budget_s: flo
         fh.flush()
 
     async def go() -> None:
-        async with httpx.AsyncClient(base_url=s.target_url, timeout=s.timeout_s) as client:
-            runner = SequenceRunner(client, g, ResourcePool(), RepairEngine(s), sink=sink)
+        async with httpx.AsyncClient(base_url=s.target_url, timeout=s.timeout_s, transport=transport) as client:
+            runner = SequenceRunner(client, g, pool, RepairEngine(s), sink=sink)
             seqs = plan_sequences(g, s.seeds)
             for seq in seqs:
-                await runner.run_sequence(seq)
-            await runner.run_filters()
+                await runner.run_sequence(seq, user)
+            await runner.run_filters(user)
             if mutate:
-                await runner.run_mutations(seqs[0])
+                await runner.run_mutations(seqs[0], user)
                 for alt in out_of_order(seqs[0]):
-                    await runner.run_sequence(alt)
+                    await runner.run_sequence(alt, user)
 
     async def main() -> None:
         await asyncio.wait_for(go(), budget_s)

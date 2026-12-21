@@ -1,4 +1,4 @@
-"""Oracles L1-L4. Each takes the full trace and returns Findings (indices = trace positions)."""
+"""Oracles L1-L4 plus cross-user auth. Each takes the full trace and returns Findings (indices = trace positions)."""
 from __future__ import annotations
 
 import fnmatch
@@ -244,9 +244,20 @@ def l4_filter(recs: list[TraceRecord], ops: Ops) -> list[Finding]:
     return out
 
 
+# ---- auth (BOLA/IDOR) ----
+def auth_cross_user(recs: list[TraceRecord], ops: Ops) -> list[Finding]:
+    """A request sent with another user's token (cross_user_token mutation) was accepted."""
+    return [Finding(severity="high", layer="auth", fingerprint=_fp("auth", "cross_user_access", r.op_id),
+                    evidence={"sub": "cross_user_access", "op_id": r.op_id, "method": r.method, "url": r.url,
+                              "status": r.status, "expect": {"kind": "status_in", "values": [401, 403]}},
+                    trace_indices=[i])
+            for i, r in enumerate(recs)
+            if r.mutation == "cross_user_token" and r.status is not None and 200 <= r.status < 300]
+
+
 def run_oracles(recs: list[TraceRecord], ops: Ops) -> list[Finding]:
     seen: dict[str, Finding] = {}
-    for fn in (l1_crash, l2_conformance, l3_metamorphic, l4_filter):
+    for fn in (l1_crash, l2_conformance, l3_metamorphic, l4_filter, auth_cross_user):
         for f in fn(recs, ops):
             seen.setdefault(f.fingerprint, f)
     return sorted(seen.values(), key=lambda f: (f.layer, f.trace_indices[-1]))

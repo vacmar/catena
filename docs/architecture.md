@@ -22,6 +22,7 @@ oracles
    L2  status / schema / content-type vs spec
    L3  metamorphic CRUD: create-read, update-read, delete-read, idempotency
    L4  filtered vs unfiltered query consistency
+   auth  cross-user token accepted (2xx) -> BOLA/IDOR, needs --token-a and --token-b
    |
    v
 findings.json  (severity, layer, fingerprint, evidence, trace_indices)

@@ -6,7 +6,6 @@ from .config import Settings
 from .dependency_graph import DependencyGraph
 from .spec_parser import parse_file
 
-MAX_REPROS = 25
 app = typer.Typer(help="CATENA: dependency-aware stateful API fuzzing.", no_args_is_help=True)
 
 
@@ -25,19 +24,7 @@ def fuzz(spec: str = typer.Option(None), target: str = typer.Option(None),
          dry_run: bool = typer.Option(False, help="Only print the graph"),
          mutate: bool = typer.Option(True, help="Run mutation and out-of-order variants")):
     """Build the dependency graph, then run ordered sequences against the target."""
-    import asyncio
-    import json
-    import time
-    from pathlib import Path
-
-    import httpx
-
-    from .error_repair import RepairEngine
-    from .minimizer import export_reproducer
-    from .mutators import out_of_order
-    from .oracles import run_oracles
-    from .resource_pool import ResourcePool
-    from .sequence_runner import SequenceRunner, plan_sequences
+    from .fuzz_core import run_fuzz
 
     s = _settings(spec, target)
     g = DependencyGraph(parse_file(s.spec_path), use_semantic=semantic)
@@ -46,64 +33,69 @@ def fuzz(spec: str = typer.Option(None), target: str = typer.Option(None),
     typer.echo("order: " + ", ".join(g.order()))
     if dry_run:
         return
-
-    async def go():
-        async with httpx.AsyncClient(base_url=s.target_url, timeout=s.timeout_s) as client:
-            runner = SequenceRunner(client, g, ResourcePool(), RepairEngine(s))
-            recs = []
-            seqs = plan_sequences(g, s.seeds)
-            for seq in seqs:
-                recs += await runner.run_sequence(seq)
-            recs += await runner.run_filters()
-            if mutate:
-                recs += await runner.run_mutations(seqs[0])
-                for alt in out_of_order(seqs[0]):
-                    recs += await runner.run_sequence(alt)
-            return recs
-
-    recs = asyncio.run(go())
-    findings = run_oracles(recs, g.ops)
-    run_id = time.strftime("%Y%m%d-%H%M%S")
-    out = Path(s.runs_dir) / run_id
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "traces.jsonl").write_text("".join(r.model_dump_json() + "\n" for r in recs))
-    (out / "findings.json").write_text(json.dumps([f.model_dump() for f in findings], indent=2, default=str))
-    repros = [export_reproducer(out / "reproducers", f, recs, g.ops, s.target_url) for f in findings[:MAX_REPROS]]
-    by = lambda k: {v: sum(1 for f in findings if getattr(f, k) == v) for v in sorted({getattr(f, k) for f in findings})}
-    (out / "summary.json").write_text(json.dumps({
-        "run_id": run_id, "target": s.target_url, "spec": s.spec_path, "seeds": s.seeds, "requests": len(recs),
-        "errors": sum(1 for r in recs if r.status is None), "findings": len(findings),
-        "by_layer": by("layer"), "by_severity": by("severity"), "reproducers": repros,
-        "note": "trace_indices are 0-based line numbers in traces.jsonl"}, indent=2))
+    out, recs, findings = run_fuzz(s, g, mutate=mutate)
     typer.echo(f"{len(recs)} requests, {len(findings)} findings -> {out}")
 
 
 @app.command()
-def bench(spec: str = typer.Option(None), target: str = typer.Option(None)):
-    """Run benchmark across configured seeds."""
-    s = _settings(spec, target)
-    typer.echo(f"bench: target={s.target_url} seeds={s.seeds} (not implemented)")
+def bench(targets: str = typer.Option("benchmark/targets.yaml", help="Defects4REST targets file"),
+          bug_id: str = typer.Option(None, help="Only this bug id"),
+          budget: float = typer.Option(60, help="Seconds per tool per target (same for CATENA and Schemathesis)"),
+          dry_run: bool = typer.Option(False, help="Write empty metrics.csv/comparison.json; start nothing"),
+          verify: bool = typer.Option(True, help="Replay findings on buggy+patched to label TP/FP")):
+    """Compare CATENA with Schemathesis; writes runs/bench-<ts>/{metrics.csv,comparison.json}."""
+    import time
+    from pathlib import Path
+
+    from .benchmark import load_targets, run_bench
+
+    s = Settings()
+    ts = load_targets(targets, bug_id)
+    if not ts:
+        raise typer.BadParameter("no matching targets")
+    out = Path(s.runs_dir) / f"bench-{time.strftime('%Y%m%d-%H%M%S')}"
+    run_bench(ts, budget, s.seeds, out, dry_run=dry_run, verify=verify)
+    typer.echo(f"bench -> {out}")
 
 
 @app.command()
-def replay(run: str = typer.Argument(..., help="Run id or path in runs/")):
-    """Replay a recorded run."""
-    typer.echo(f"replay: {run} (not implemented)")
+def replay(bug_id: str = typer.Option(..., "--bug-id"),
+           mode: str = typer.Option("both", help="buggy | patched | both"),
+           run: str = typer.Option(None, help="Run id under runs/ (default: latest non-bench run)"),
+           targets: str = typer.Option("benchmark/targets.yaml")):
+    """Replay a run's reproducers. TP = fails on buggy and passes on patched, else FP."""
+    from pathlib import Path
+
+    from .benchmark import load_targets
+    from .benchmark import replay as do_replay
+
+    if mode not in ("buggy", "patched", "both"):
+        raise typer.BadParameter("mode must be buggy, patched or both")
+    s = Settings()
+    ts = load_targets(targets, bug_id)
+    if not ts:
+        raise typer.BadParameter(f"bug id not in {targets}")
+    if run is None:
+        cands = sorted(d for d in Path(s.runs_dir).glob("*") if d.is_dir() and (d / "reproducers").is_dir())
+        if not cands:
+            raise typer.BadParameter("no runs with reproducers")
+        run_dir = cands[-1]
+    else:
+        run_dir = Path(s.runs_dir) / run
+    res = do_replay(ts[0], run_dir, mode)
+    for fp in res["outcomes"].get("buggy", res["outcomes"].get(mode, {})):
+        o = {m: res["outcomes"][m].get(fp) for m in res["outcomes"]}
+        typer.echo(f"{fp}  {o}  {res['verdicts'].get(fp, '-')}")
 
 
 @app.command()
-def serve(host: str = "127.0.0.1", port: int = 8080):
-    """Start the API/WebSocket server."""
+def serve(host: str = "127.0.0.1", port: int = 8080, runs_dir: str = typer.Option(None)):
+    """Start the API/WebSocket server over runs/."""
     import uvicorn
-    from fastapi import FastAPI
 
-    api = FastAPI(title="CATENA")
+    from .server import create_app
 
-    @api.get("/health")
-    def health():
-        return {"status": "ok"}
-
-    uvicorn.run(api, host=host, port=port)
+    uvicorn.run(create_app(runs_dir or Settings().runs_dir), host=host, port=port)
 
 
 @app.command()

@@ -32,6 +32,7 @@ class TraceRecord(BaseModel):
     mutation: str | None = None
     elapsed_ms: float = 0.0
     resp_content_type: str | None = None
+    t_s: float = 0.0  # seconds since runner start
 
 
 def plan_sequences(graph: DependencyGraph, seeds: list[int]) -> list[list[str]]:
@@ -52,8 +53,9 @@ def plan_sequences(graph: DependencyGraph, seeds: list[int]) -> list[list[str]]:
 
 class SequenceRunner:
     def __init__(self, client: httpx.AsyncClient, graph: DependencyGraph,
-                 pool: ResourcePool | None = None, repair: RepairEngine | None = None):
-        self.client, self.graph = client, graph
+                 pool: ResourcePool | None = None, repair: RepairEngine | None = None, sink=None):
+        self.client, self.graph, self.sink = client, graph, sink
+        self.t0 = time.perf_counter()
         self.pool = pool or ResourcePool()
         self.repair = repair or RepairEngine()
         self.step = 0
@@ -95,7 +97,9 @@ class SequenceRunner:
             recs.append(TraceRecord(step=self.step, user=user, op_id=op_id, method=op.method, url=url,
                                     request=req, status=status, response=resp, error=err, repaired=repaired,
                                     mutation=mutation, elapsed_ms=(time.perf_counter() - t0) * 1000,
-                                    resp_content_type=ctype))
+                                    resp_content_type=ctype, t_s=time.perf_counter() - self.t0))
+            if self.sink:
+                self.sink(recs[-1])
             if status is None:
                 break
             if 200 <= status < 300:

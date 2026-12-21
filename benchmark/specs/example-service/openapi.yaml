@@ -1,0 +1,65 @@
+openapi: 3.0.3
+info:
+  title: Example Service
+  version: "1.0"
+paths:
+  /items:
+    post:
+      operationId: create_item
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ItemInput"}
+      responses:
+        "201":
+          description: created
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Item"}
+        "422": {description: validation error}
+  /items/{item_id}:
+    parameters:
+      - {name: item_id, in: path, required: true, schema: {type: integer}}
+    get:
+      operationId: get_item
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Item"}
+        "404": {description: not found}
+    put:
+      operationId: update_item
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ItemInput"}
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Item"}
+        "404": {description: not found}
+        "422": {description: validation error}
+    delete:
+      operationId: delete_item
+      responses:
+        "204": {description: deleted}
+        "404": {description: not found}
+components:
+  schemas:
+    ItemInput:
+      type: object
+      required: [name]
+      properties:
+        name: {type: string}
+    Item:
+      type: object
+      required: [id, name]
+      properties:
+        id: {type: integer}
+        name: {type: string}

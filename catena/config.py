@@ -1,3 +1,4 @@
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,6 +14,6 @@ class Settings(BaseSettings):
     slm_endpoint_budget: int = 6  # total SLM calls allowed per endpoint (op_id)
     slm_base_url: str | None = None  # CATENA_SLM_BASE_URL, OpenAI-compatible (Ollama: http://localhost:11434/v1)
     slm_model: str | None = None  # CATENA_SLM_MODEL
-    slm_api_key: str | None = None  # CATENA_SLM_API_KEY
+    slm_api_key: SecretStr | None = None  # CATENA_SLM_API_KEY; redacted in repr/model_dump/JSON
     cache_dir: str = ".catena_cache"
     runs_dir: str = "runs"

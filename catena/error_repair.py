@@ -125,7 +125,8 @@ class RepairEngine:
         self.settings = settings or Settings()
         st = self.settings
         if slm is None and st.slm_enabled and st.slm_base_url and st.slm_model:
-            slm = http_slm(st.slm_base_url, st.slm_model, st.slm_api_key)
+            key = st.slm_api_key.get_secret_value() if st.slm_api_key else None  # only unwrapped here
+            slm = http_slm(st.slm_base_url, st.slm_model, key)
         if slm is None and st.slm_enabled and not (st.slm_base_url and st.slm_model):
             missing = [n for n, v in (("slm_base_url", st.slm_base_url), ("slm_model", st.slm_model)) if not v]
             log.warning("slm_enabled=True but %s not set (CATENA_%s); SLM repair disabled, using rules only",

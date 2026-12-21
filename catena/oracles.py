@@ -7,6 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from .schema_check import validate
 from .sequence_runner import TraceRecord
 from .spec_parser import Operation
 
@@ -43,46 +44,6 @@ def l1_crash(recs: list[TraceRecord], ops: Ops) -> list[Finding]:
 
 
 # ---- L2 ----
-_T = {"string": str, "integer": int, "number": (int, float), "boolean": bool, "array": list, "object": dict}
-
-
-def validate(schema: Any, v: Any, path: str = "$") -> list[str]:
-    """Minimal JSON-schema subset check. Messages carry paths, never values."""
-    if not isinstance(schema, dict):
-        return []
-    t = schema.get("type")
-    types = t if isinstance(t, list) else [t]
-    if v is None:
-        return [] if schema.get("nullable") or "null" in types or t is None else [f"{path}: null"]
-    t = next((x for x in types if x in _T), None)
-    if t:
-        ok = isinstance(v, _T[t]) and not (t in ("integer", "number") and isinstance(v, bool))
-        if not ok:
-            return [f"{path}: expected {t}"]
-    errs: list[str] = []
-    if "enum" in schema and v not in schema["enum"]:
-        errs.append(f"{path}: enum")
-    if isinstance(v, (int, float)) and not isinstance(v, bool):
-        if "minimum" in schema and v < schema["minimum"]:
-            errs.append(f"{path}: minimum")
-        if "maximum" in schema and v > schema["maximum"]:
-            errs.append(f"{path}: maximum")
-    if isinstance(v, str):
-        if "minLength" in schema and len(v) < schema["minLength"]:
-            errs.append(f"{path}: minLength")
-        if "maxLength" in schema and len(v) > schema["maxLength"]:
-            errs.append(f"{path}: maxLength")
-    if isinstance(v, dict):
-        errs += [f"{path}.{k}: required" for k in schema.get("required", []) if k not in v]
-        for k, ps in schema.get("properties", {}).items():
-            if k in v:
-                errs += validate(ps, v[k], f"{path}.{k}")
-    if isinstance(v, list) and "items" in schema:
-        for n, it in enumerate(v):
-            errs += validate(schema["items"], it, f"{path}[]")
-    return sorted(set(errs))
-
-
 def _code_ok(st: str, codes: list[str]) -> bool:
     return st in codes or "default" in codes or f"{st[0]}XX" in [c.upper() for c in codes]
 
@@ -245,19 +206,48 @@ def l4_filter(recs: list[TraceRecord], ops: Ops) -> list[Finding]:
 
 
 # ---- auth (BOLA/IDOR) ----
-def auth_cross_user(recs: list[TraceRecord], ops: Ops) -> list[Finding]:
-    """A request sent with another user's token (cross_user_token mutation) was accepted."""
-    return [Finding(severity="high", layer="auth", fingerprint=_fp("auth", "cross_user_access", r.op_id),
-                    evidence={"sub": "cross_user_access", "op_id": r.op_id, "method": r.method, "url": r.url,
-                              "status": r.status, "expect": {"kind": "status_in", "values": [401, 403]}},
-                    trace_indices=[i])
-            for i, r in enumerate(recs)
-            if r.mutation == "cross_user_token" and r.status is not None and 200 <= r.status < 300]
+def is_public(op: Operation) -> bool:
+    """Spec explicitly says no authentication is needed (`security: []`, or no scheme in any requirement)."""
+    return op.security_declared and not any(op.security)
 
 
-def run_oracles(recs: list[TraceRecord], ops: Ops) -> list[Finding]:
+def auth_cross_user(recs: list[TraceRecord], ops: Ops, security_aware: bool = False) -> list[Finding]:
+    """A request sent with another user's token (cross_user_token mutation) was accepted.
+
+    security_aware=False: every accepted swap is a high finding.
+    security_aware=True, using each operation's declared security:
+      explicitly public            -> no finding (the token is irrelevant)
+      no security declared         -> downgraded to low (spec does not say the route needs auth)
+      requires a security scheme   -> high
+      operation not in `ops`       -> high
+    """
+    out = []
+    for i, r in enumerate(recs):
+        if r.mutation != "cross_user_token" or r.status is None or not 200 <= r.status < 300:
+            continue
+        sev, note = "high", None
+        op = ops.get(r.op_id) if security_aware else None
+        if op is not None:
+            if is_public(op):
+                continue
+            if not op.security_declared:
+                sev, note = "low", "spec declares no security for this operation; cannot tell if the resource is user-scoped"
+        ev = {"sub": "cross_user_access", "op_id": r.op_id, "method": r.method, "url": r.url, "status": r.status,
+              "expect": {"kind": "status_in", "values": [401, 403]}}
+        if note:
+            ev["note"] = note
+        out.append(Finding(severity=sev, layer="auth", fingerprint=_fp("auth", "cross_user_access", r.op_id),
+                           evidence=ev, trace_indices=[i]))
+    return out
+
+
+def run_oracles(recs: list[TraceRecord], ops: Ops, security_aware: bool | None = None) -> list[Finding]:
+    """security_aware=None: on when the spec declares security anywhere; off keeps the old auth behavior."""
+    if security_aware is None:
+        security_aware = any(o.security_declared for o in ops.values())
     seen: dict[str, Finding] = {}
-    for fn in (l1_crash, l2_conformance, l3_metamorphic, l4_filter, auth_cross_user):
+    for fn in (l1_crash, l2_conformance, l3_metamorphic, l4_filter,
+               lambda r, o: auth_cross_user(r, o, security_aware)):
         for f in fn(recs, ops):
             seen.setdefault(f.fingerprint, f)
     return sorted(seen.values(), key=lambda f: (f.layer, f.trace_indices[-1]))

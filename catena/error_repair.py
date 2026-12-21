@@ -14,6 +14,7 @@ import httpx
 
 from .config import Settings
 from .mutators import generate
+from .schema_check import validate_patch
 from .spec_parser import Operation
 
 SLM = Callable[[str], str]
@@ -185,6 +186,9 @@ class RepairEngine:
             return None
         key = self._key(op, self.err_sig(status, error))
         patch = self._cache_get(key)
+        if patch is not None and (errs := validate_patch(op.request_schema, patch)):
+            log.warning("ignoring cached SLM patch for %s: %s", op.op_id, "; ".join(errs[:3]))
+            patch = None
         if patch is None:
             prompt = json.dumps({"task": "Return ONLY a JSON object of fields to set so the request passes validation.",
                                  "operation": f"{op.method} {op.path}", "schema": op.request_schema,
@@ -197,10 +201,14 @@ class RepairEngine:
                     out = json.loads(self.slm(prompt))
                 except (ValueError, TypeError, KeyError, IndexError, httpx.HTTPError):
                     continue
-                if isinstance(out, dict):
-                    patch = out
-                    self._cache_put(key, patch)
-                    break
+                if not isinstance(out, dict):
+                    continue
+                if (errs := validate_patch(op.request_schema, out)):  # never cache or apply an invalid patch
+                    log.warning("rejected SLM patch for %s: %s", op.op_id, "; ".join(errs[:3]))
+                    continue
+                patch = out
+                self._cache_put(key, patch)
+                break
         if patch is None:
             return None
         merged = {**(body if isinstance(body, dict) else {}), **patch}

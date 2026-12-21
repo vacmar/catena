@@ -20,6 +20,7 @@ class Operation(BaseModel):
     request_schema: dict[str, Any] | None = None
     response_schemas: dict[str, dict[str, Any]] = Field(default_factory=dict)
     security: list[dict[str, list[str]]] = Field(default_factory=list)
+    security_declared: bool = False  # op-level or global `security` present (an empty list counts: explicit public)
     response_codes: list[str] = Field(default_factory=list)
     response_content_types: dict[str, list[str]] = Field(default_factory=dict)
 
@@ -49,13 +50,13 @@ def _resolve(node: Any, root: dict, seen: frozenset = frozenset()) -> Any:
 def parse_spec(spec: dict[str, Any]) -> list[Operation]:
     spec = _resolve(spec, spec)
     v2 = "swagger" in spec
-    global_sec = spec.get("security", [])
     ops: list[Operation] = []
     for path, item in (spec.get("paths") or {}).items():
         shared = item.get("parameters", [])
         for method, op in item.items():
             if method.lower() not in METHODS or not isinstance(op, dict):
                 continue
+            eff_sec = op.get("security") if "security" in op else spec.get("security")
             params = shared + op.get("parameters", [])
             path_params = [p["name"] for p in params if p.get("in") == "path"]
             query_params = [p["name"] for p in params if p.get("in") == "query"]
@@ -97,7 +98,8 @@ def parse_spec(spec: dict[str, Any]) -> list[Operation]:
                     query_params=query_params,
                     request_schema=req,
                     response_schemas=resp,
-                    security=op.get("security", global_sec),
+                    security=eff_sec or [],
+                    security_declared=eff_sec is not None,
                     response_codes=codes,
                     response_content_types=ctypes,
                 )

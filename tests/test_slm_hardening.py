@@ -69,8 +69,8 @@ def test_cache_put_survives_os_errors(tmp_path, caplog):
 def test_cache_does_not_leak_across_schemas_or_ops(tmp_path):
     calls = []
     e = engine(tmp_path, calls)
-    s1 = {"type": "object", "properties": {"a": {"type": "string"}}}
-    s2 = {"type": "object", "properties": {"a": {"type": "integer"}}}
+    s1 = {"type": "object", "properties": {"a": {"type": "string"}, "unit": {"type": "string"}}}
+    s2 = {"type": "object", "properties": {"a": {"type": "integer"}, "unit": {"type": "string"}}}
     e.repair(op(s1), {}, 400, ERR)
     e.repair(op(s1), {}, 400, ERR)
     assert len(calls) == 1  # same op, schema, error: cached

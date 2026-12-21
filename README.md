@@ -19,6 +19,17 @@ catena fuzz --spec benchmark/specs/example-service/openapi.yaml --target http://
 
 Output goes to `runs/<run_id>/`: `traces.jsonl`, `findings.json`, `summary.json`, `graph.json`, `reproducers/`.
 
+## Demo
+
+![CATENA dashboard: live dependency graph, update_read finding card, CATENA vs Schemathesis charts](docs/dashboard.png)
+
+Dashboard on the buggy demo service (`benchmark/demo_buggy_api.py`):
+- Live React Flow graph of the `/items` operations (green = 2xx, amber = repaired 400/422, red = finding).
+- L3 `update_read` finding card: PUT returned 200 but the next GET returned the old value, with curl/pytest reproducer and buggy vs patched replay status.
+- CATENA vs Schemathesis charts: valid 2xx rate, operation coverage, verified true positives.
+
+Steps to reproduce: [docs/architecture.md](docs/architecture.md#demo-buggy-vs-patched).
+
 ## Commands
 
 | Command | Purpose |

@@ -98,9 +98,40 @@ def serve(host: str = "127.0.0.1", port: int = 8080, runs_dir: str = typer.Optio
     uvicorn.run(create_app(runs_dir or Settings().runs_dir), host=host, port=port)
 
 
-@app.command()
-def hook(spec: str = typer.Option(None)):
-    """Hook entry point (CI / pre-commit)."""
-    s = _settings(spec, None)
-    parse_file(s.spec_path)
-    typer.echo("hook: spec ok")
+hook_app = typer.Typer(help="Git hook and CI integration.", no_args_is_help=True)
+app.add_typer(hook_app, name="hook")
+
+
+@hook_app.command("install")
+def hook_install(kind: str = typer.Option("pre-push", "--type", help="pre-push | pre-commit"),
+                 repo: str = typer.Option(".", help="Repository path"),
+                 force: bool = typer.Option(False, help="Back up and replace an existing non-catena hook")):
+    """Install an opt-in git hook that runs `catena hook run`."""
+    from pathlib import Path
+
+    from .githook import install_hook
+
+    try:
+        path = install_hook(Path(repo).resolve(), kind, force)
+    except (ValueError, RuntimeError, FileExistsError) as e:
+        typer.echo(f"error: {e}", err=True)
+        raise typer.Exit(1)
+    typer.echo(f"installed {path}")
+
+
+@hook_app.command("run")
+def hook_run(spec: list[str] = typer.Option(None, help="Spec(s) to check (default: changed specs)"),
+             repo: str = typer.Option("."), base: str = typer.Option(None, help="Base ref for change detection"),
+             staged: bool = typer.Option(False, help="Use staged files (pre-commit)"),
+             target: str = typer.Option(None, envvar="CATENA_TARGET_URL", help="Running service to fuzz"),
+             budget: float = typer.Option(30, help="Fuzz time budget in seconds"),
+             fail_on: str = typer.Option("high", help="high | any | never")):
+    """Smoke check: validate changed specs, build the graph, optionally fuzz a target."""
+    from pathlib import Path
+
+    from .githook import smoke
+
+    s = Settings()
+    ok, log = smoke(Path(repo).resolve(), spec or [], base, staged, target, budget, fail_on, s.runs_dir, s.spec_path)
+    typer.echo("\n".join(log))
+    raise typer.Exit(0 if ok else 1)

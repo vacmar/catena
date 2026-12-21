@@ -1,0 +1,54 @@
+name: catena-check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  catena:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e .
+
+      # Optional live fuzzing: set repo variables CATENA_TARGET_URL (and CATENA_START_CMD
+      # to launch the service). Without them only spec/graph checks run.
+      - name: Start service
+        if: ${{ vars.CATENA_START_CMD != '' && vars.CATENA_TARGET_URL != '' }}
+        env:
+          START_CMD: ${{ vars.CATENA_START_CMD }}
+          TARGET_URL: ${{ vars.CATENA_TARGET_URL }}
+        run: |
+          nohup sh -c "$START_CMD" > service.log 2>&1 &
+          for i in $(seq 60); do curl -s -o /dev/null "$TARGET_URL" && exit 0; sleep 1; done
+          echo "service not ready"; cat service.log; exit 1
+
+      - name: CATENA smoke check
+        env:
+          CATENA_TARGET_URL: ${{ vars.CATENA_TARGET_URL }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: catena hook run --base "$BASE_SHA" --budget 60 --fail-on high
+
+      - name: Upload reproducers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: catena-reproducers
+          path: runs/*/reproducers/
+          if-no-files-found: ignore

@@ -107,7 +107,8 @@ class RepairEngine:
     @staticmethod
     def err_sig(status: int, error: Any) -> str:
         text = " ".join(m for _, m in _messages(error))
-        return f"{status}:{re.sub(r'\s+', ' ', text).strip().lower()}"
+        cleaned = re.sub(r"\s+", " ", text).strip().lower()
+        return f"{status}:{cleaned}"
 
     def _key(self, op_id: str, sig: str) -> str:
         return hashlib.sha256((op_id + sig).encode()).hexdigest()

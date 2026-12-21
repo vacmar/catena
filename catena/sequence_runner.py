@@ -1,0 +1,128 @@
+"""Async dependency-ordered sequence execution."""
+from __future__ import annotations
+
+import random
+import time
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+import networkx as nx
+from pydantic import BaseModel
+
+from .dependency_graph import DependencyGraph
+from .error_repair import RepairEngine
+from .mutators import cross_user_headers, generate, mutate_body
+from .resource_pool import ResourcePool
+
+MAX_REPAIRS = 3
+
+
+class TraceRecord(BaseModel):
+    step: int
+    user: str
+    op_id: str
+    method: str
+    url: str
+    request: dict[str, Any]
+    status: int | None
+    response: Any = None
+    error: str | None = None
+    repaired: bool = False
+    mutation: str | None = None
+    elapsed_ms: float = 0.0
+
+
+def plan_sequences(graph: DependencyGraph, seeds: list[int]) -> list[list[str]]:
+    """One random topological order per seed (deduplicated)."""
+    g = graph.graph
+    out: list[list[str]] = []
+    for seed in seeds:
+        rng = random.Random(seed)
+        rank = {n: rng.random() for n in g.nodes}
+        try:
+            seq = list(nx.lexicographical_topological_sort(g, key=rank.get))
+        except nx.NetworkXUnfeasible:
+            seq = sorted(g.nodes, key=rank.get)
+        if seq not in out:
+            out.append(seq)
+    return out
+
+
+class SequenceRunner:
+    def __init__(self, client: httpx.AsyncClient, graph: DependencyGraph,
+                 pool: ResourcePool | None = None, repair: RepairEngine | None = None):
+        self.client, self.graph = client, graph
+        self.pool = pool or ResourcePool()
+        self.repair = repair or RepairEngine()
+        self.step = 0
+
+    def build_request(self, op_id: str, user: str) -> dict[str, Any]:
+        op = self.graph.ops[op_id]
+        pp = {p: "0" for p in op.path_params}
+        pp.update(self.pool.resolve_refs(op))
+        body = generate(op.request_schema) if op.request_schema else None
+        if isinstance(body, dict):
+            for k in body:
+                if k.lower().endswith("id") and (v := self.pool.lookup(k)) is not None:
+                    body[k] = v
+        return {"path_params": pp, "query": {}, "body": body, "headers": self.pool.headers_for(user)}
+
+    async def _call(self, op_id: str, req: dict, user: str, mutation: str | None = None,
+                    repair: bool = True) -> list[TraceRecord]:
+        op = self.graph.ops[op_id]
+        recs: list[TraceRecord] = []
+        repaired = False
+        for _ in range(MAX_REPAIRS + 1):
+            url = op.path
+            for k, v in req["path_params"].items():
+                url = url.replace("{" + k + "}", quote(str(v), safe=""))
+            t0, status, resp, err = time.perf_counter(), None, None, None
+            try:
+                r = await self.client.request(op.method, url, params=req["query"] or None,
+                                              json=req["body"] if req["body"] is not None else None,
+                                              headers=req["headers"])
+                status = r.status_code
+                try:
+                    resp = r.json()
+                except ValueError:
+                    resp = r.text
+            except httpx.HTTPError as e:
+                err = f"{type(e).__name__}: {e}"
+            self.step += 1
+            recs.append(TraceRecord(step=self.step, user=user, op_id=op_id, method=op.method, url=url,
+                                    request=req, status=status, response=resp, error=err, repaired=repaired,
+                                    mutation=mutation, elapsed_ms=(time.perf_counter() - t0) * 1000))
+            if status is None:
+                break
+            if 200 <= status < 300:
+                self.pool.record_response(op, status, resp, user)
+                if isinstance(resp, (dict, list)):
+                    self.graph.add_runtime_edges_from_response(op_id, resp)
+                break
+            if not repair or status not in (400, 422):
+                break
+            fixed = self.repair.repair(op, req["body"], status, resp)
+            if fixed is None:
+                break
+            req = {**req, "body": fixed}
+            repaired = True
+        return recs
+
+    async def run_sequence(self, seq: list[str], user: str = "default") -> list[TraceRecord]:
+        recs: list[TraceRecord] = []
+        for op_id in seq:
+            recs += await self._call(op_id, self.build_request(op_id, user), user)
+        return recs
+
+    async def run_mutations(self, seq: list[str], user: str = "default") -> list[TraceRecord]:
+        """Run seq[:-1] normally, then send mutated variants of the last op (no repair)."""
+        recs = await self.run_sequence(seq[:-1], user)
+        last = seq[-1]
+        op, base = self.graph.ops[last], self.build_request(last, user)
+        for name, body in mutate_body(op, base["body"]):
+            recs += await self._call(last, {**base, "body": body}, user, mutation=name, repair=False)
+        hdrs = cross_user_headers(self.pool, user)
+        if hdrs:
+            recs += await self._call(last, {**base, "headers": hdrs}, user, mutation="cross_user_token", repair=False)
+        return recs

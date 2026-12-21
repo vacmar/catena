@@ -20,13 +20,49 @@ def _settings(spec: str | None, target: str | None) -> Settings:
 
 @app.command()
 def fuzz(spec: str = typer.Option(None), target: str = typer.Option(None),
-         semantic: bool = typer.Option(True, help="Use MiniLM semantic edges")):
-    """Build the dependency graph and print the operation order."""
+         semantic: bool = typer.Option(True, help="Use MiniLM semantic edges"),
+         dry_run: bool = typer.Option(False, help="Only print the graph"),
+         mutate: bool = typer.Option(True, help="Run mutation and out-of-order variants")):
+    """Build the dependency graph, then run ordered sequences against the target."""
+    import asyncio
+    import time
+    from pathlib import Path
+
+    import httpx
+
+    from .error_repair import RepairEngine
+    from .mutators import out_of_order
+    from .resource_pool import ResourcePool
+    from .sequence_runner import SequenceRunner, plan_sequences
+
     s = _settings(spec, target)
     g = DependencyGraph(parse_file(s.spec_path), use_semantic=semantic)
     for a, b, d in g.graph.edges(data=True):
         typer.echo(f"{a} -> {b} [{d['kind']}]")
     typer.echo("order: " + ", ".join(g.order()))
+    if dry_run:
+        return
+
+    async def go():
+        async with httpx.AsyncClient(base_url=s.target_url, timeout=s.timeout_s) as client:
+            runner = SequenceRunner(client, g, ResourcePool(), RepairEngine(s))
+            recs = []
+            seqs = plan_sequences(g, s.seeds)
+            for seq in seqs:
+                recs += await runner.run_sequence(seq)
+            if mutate:
+                recs += await runner.run_mutations(seqs[0])
+                for alt in out_of_order(seqs[0]):
+                    recs += await runner.run_sequence(alt)
+            return recs
+
+    recs = asyncio.run(go())
+    out = Path(s.runs_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    f = out / f"run-{int(time.time())}.jsonl"
+    f.write_text("".join(r.model_dump_json() + "\n" for r in recs))
+    bad = [r for r in recs if r.status is None or r.status >= 500]
+    typer.echo(f"{len(recs)} requests, {len(bad)} 5xx/errors, trace: {f}")
 
 
 @app.command()

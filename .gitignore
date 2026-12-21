@@ -10,3 +10,4 @@ node_modules/
 .catena_cache/
 runs/*.db
 .env
+runs/

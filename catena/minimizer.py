@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 from urllib.parse import quote, urlencode
 
+from .headers import REDACTED, body_env, env_name
 from .oracles import Finding, Ops, run_oracles
+from .resource_pool import CREATE_KEYS, NAME_KEYS
 from .sequence_runner import TraceRecord
 
 
@@ -42,11 +45,21 @@ def close_deps(idxs: list[int], recs: list[TraceRecord]) -> list[int]:
         needs = [str(v) for v in r.request["path_params"].values()]
         auth = r.request.get("headers", {}).get("Authorization", "")
         tok = auth.removeprefix("Bearer ") if auth else None
+        if r.adopted_step is not None:  # the creation whose credentials this request used must stay
+            for k in range(i):
+                if recs[k].step == r.adopted_step and k not in keep:
+                    keep.add(k)
+                    work.append(k)
         for k in range(i - 1, -1, -1):
             p = recs[k]
             if p.status is None or not 200 <= p.status < 300 or not isinstance(p.response, dict):
                 continue
             hit = str(p.response.get("id")) in needs or (tok and tok in p.response.values())
+            body = p.request.get("body")
+            hit = hit or (p.method == "POST" and isinstance(body, dict)  # created without Location/id: key sent in the request
+                          and any(str(body.get(k)) in needs for k in CREATE_KEYS if body.get(k) is not None))
+            hit = hit or (p.location and p.location.rstrip("/").rsplit("/", 1)[-1] in needs) \
+                or any(p.response.get(k) is not None and str(p.response[k]) in needs for k in NAME_KEYS)
             if hit and k not in keep:
                 keep.add(k)
                 work.append(k)
@@ -75,6 +88,28 @@ def _qs(r: TraceRecord) -> str:
     return "?" + urlencode(r.request["query"]) if r.request.get("query") else ""
 
 
+def _secret_keys(body: Any) -> list[str]:
+    return [k for k, v in body.items() if v == REDACTED] if isinstance(body, dict) else []
+
+
+def _sh_body(body: Any) -> str:
+    """Shell-quoted JSON body; masked top-level fields read CATENA_BODY_<FIELD> at replay time."""
+    keys = _secret_keys(body)
+    if not keys:
+        return shlex.quote(json.dumps(body))
+    marked = {k: (f"@@CATENA:{k}@@" if k in keys else v) for k, v in body.items()}
+    parts = re.split(r"@@CATENA:(.*?)@@", json.dumps(marked))
+    return "".join(shlex.quote(p) if n % 2 == 0 else f'"${{{body_env(p)}:-{REDACTED}}}"' for n, p in enumerate(parts))
+
+
+def _py_body(body: Any) -> str:
+    keys = _secret_keys(body)
+    if not keys:
+        return repr(body)
+    return "{" + ", ".join(f"{k!r}: os.environ.get({body_env(k)!r}, {REDACTED!r})" if k in keys else f"{k!r}: {v!r}"
+                           for k, v in body.items()) + "}"
+
+
 def _sh(sub: list[TraceRecord], f: Finding, base: str) -> str:
     L = ["#!/usr/bin/env bash", f"# {f.layer} {f.evidence.get('sub')} fingerprint={f.fingerprint}",
          f': "${{BASE_URL:={base}}}"', ""]
@@ -83,9 +118,12 @@ def _sh(sub: list[TraceRecord], f: Finding, base: str) -> str:
         url = _segments(r.url, idv, lambda v: "${%s}" % v) + _qs(r)
         c = f'curl -sS -X {r.method} "$BASE_URL{url}"'
         for h, v in r.request.get("headers", {}).items():
-            c += " -H " + shlex.quote(f"{h}: {v}")
+            if v == REDACTED or v.endswith(f" {REDACTED}"):  # secret supplied at replay time, never written here
+                c += " -H " + f'"{h}: {v[:len(v) - len(REDACTED)]}${{{env_name(h)}:-{REDACTED}}}"'
+            else:
+                c += " -H " + shlex.quote(f"{h}: {v}")
         if r.request.get("body") is not None:
-            c += " -H 'Content-Type: application/json' -d " + shlex.quote(json.dumps(r.request["body"]))
+            c += " -H 'Content-Type: application/json' -d " + _sh_body(r.request["body"])
         L += [f"# step {k}: {r.method} {r.op_id}", f"resp=$({c} -w '\\n%{{http_code}}')",
               f"status_{k}=${{resp##*$'\\n'}}; body_{k}=${{resp%$'\\n'*}}",
               f'echo "[{k}] {r.method} {r.url} -> $status_{k} $body_{k}"']
@@ -114,9 +152,12 @@ def _py(sub: list[TraceRecord], f: Finding, base: str) -> str:
         url = _segments(r.url, idv, lambda v: "{ids[%s]}" % v.split("_")[1])
         kw = f", params={r.request['query']!r}" if r.request.get("query") else ""
         if r.request.get("body") is not None:
-            kw += f", json={r.request['body']!r}"
+            kw += f", json={_py_body(r.request['body'])}"
         if r.request.get("headers"):
-            kw += f", headers={r.request['headers']!r}"
+            kw += ", headers={" + ", ".join(
+                f"{h!r}: {v[:len(v) - len(REDACTED)]!r} + os.environ.get({env_name(h)!r}, {REDACTED!r})"
+                if v == REDACTED or v.endswith(f" {REDACTED}") else f"{h!r}: {v!r}"
+                for h, v in r.request["headers"].items()) + "}"
         L.append(f'    r[{k}] = c.request("{r.method}", f"{url}"{kw})')
         if r.status and 200 <= r.status < 300 and isinstance(r.response, dict) and "id" in r.response:
             L.append(f"    ids[{k}] = _id(r[{k}])")
@@ -126,10 +167,14 @@ def _py(sub: list[TraceRecord], f: Finding, base: str) -> str:
     A = {
         "status_lt": [f"assert {last}.status_code < {e.get('value')}"],
         "status_in": [f"assert {last}.status_code in {e.get('values')!r}"],
-        "fields_equal": [f"body = {last}.json()", f"for k, v in {e.get('fields')!r}.items():", "    assert body.get(k) == v"],
+        "fields_equal": [f"body = {last}.json()",
+                        f"for k, v in {({k: v for k, v in (e.get('fields') or {}).items() if v != REDACTED})!r}.items():",
+                        "    assert body.get(k) == v"],  # masked secrets cannot be asserted against
         "schema": ['jsonschema = pytest.importorskip("jsonschema")', f"jsonschema.validate({last}.json(), {e.get('schema')!r})"],
         "content_type": [f'ct = {last}.headers["content-type"].split(";")[0].strip().lower()',
                          f"assert any(fnmatch.fnmatch(ct, a.lower()) for a in {e.get('allowed')!r})"],
+        "no_conflict": ["from catena.oracles_ext import consistency_violations", "",
+                        f"assert not consistency_violations({last}.json(), {e.get('subs')!r})"],
         "same_as": [f"prev = r[{e.get('prev', 0) + 1}]", f"assert {last}.status_code == prev.status_code",
                     f"assert {last}.text == prev.text"],
         "filter": [f"body = {last}.json()",

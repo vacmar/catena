@@ -1,0 +1,46 @@
+# Defects4REST targets for benchmarks/run_benchmark.py. ${VAR} and ${VAR:-default} are expanded; `~` too.
+# DEFECTS4REST: checkout of https://github.com/... Defects4REST (default ~/benchmarks/Defects4REST); the `defects4rest`
+# CLI must be on PATH. Each *_cmd runs in the foreground, deploys the build, and tears it down again on SIGTERM with
+# `--buggy|--patched --clean` (the CLI requires a version flag; --clean is only exclusive with --stop/--no-deploy).
+# ${VAR:?msg} fails fast when VAR is unset or empty. Secrets come from the environment and are never written to the outputs (only header NAMES go in the manifest).
+# NOTE: commands, ports and prerequisites below follow the Defects4REST READMEs; they are not exercised by the unit
+# tests (those use the local demo target), so check them against your deployment before a paper run.
+targets:
+  - name: enviroCar-server#45
+    bug_id: envirocar-45
+    ground_truth: "DELETE /users/{username} of a created user returns 500 after ~9s on the buggy build, 204 when patched"
+    spec_path: "${DEFECTS4REST:-~/benchmarks/Defects4REST}/bug_replication/enviroCar-server/enviroCar-server#45/enviroCar-server#45_spec.yaml"
+    base_url: http://localhost:8080/rest
+    bug_ops: [deleteUser]
+    buggy_cmd: "sh -c 'trap \"defects4rest checkout -p enviroCar-server -i 45 --buggy --clean\" EXIT TERM INT; defects4rest checkout -p enviroCar-server -i 45 --buggy; while :; do sleep 1; done'"
+    patched_cmd: "sh -c 'trap \"defects4rest checkout -p enviroCar-server -i 45 --patched --clean\" EXIT TERM INT; defects4rest checkout -p enviroCar-server -i 45 --patched; while :; do sleep 1; done'"
+    reset_cmd: ""
+    settings:
+      correlate: true
+      header_scope: op-level
+      adopt_created_auth: true
+      extra_oracles: [lifecycle]
+      lifecycle_slow_ms: 5000
+      custom_headers: {X-User: "${ENVIROCAR_USER:?set ENVIROCAR_USER}", X-Token: "${ENVIROCAR_TOKEN:?set ENVIROCAR_TOKEN}"}
+  - name: restcountries#116
+    bug_id: restcountries-116
+    ground_truth: "GET /v2/all returns a wrong Arabic-script translation for one country (data defect; needs the consistency oracle)"
+    spec_path: "${DEFECTS4REST:-~/benchmarks/Defects4REST}/bug_replication/restcountries/restcountries#116/restcountries#116_spec.json"
+    base_url: http://localhost:8080/restcountries/rest
+    bug_ops: [getAll]
+    buggy_cmd: "sh -c 'trap \"defects4rest checkout -p restcountries -i 116 --buggy --clean\" EXIT TERM INT; defects4rest checkout -p restcountries -i 116 --buggy; while :; do sleep 1; done'"
+    patched_cmd: "sh -c 'trap \"defects4rest checkout -p restcountries -i 116 --patched --clean\" EXIT TERM INT; defects4rest checkout -p restcountries -i 116 --patched; while :; do sleep 1; done'"
+    settings:
+      extra_oracles: [consistency]
+  - name: signal-cli-rest-api#387
+    bug_id: signal-387
+    ground_truth: "DELETE /v1/groups/{number}/{groupid} returns 500 for a registered number; without a registered number every call is Blocked"
+    spec_path: "${DEFECTS4REST:-~/benchmarks/Defects4REST}/bug_replication/signal-cli-rest-api/signal-cli-rest-api#387/signal-cli-rest-api#387_spec.json"
+    base_url: http://localhost:8080
+    bug_ops: [post__v1_groups_number, delete__v1_groups_number_groupid]
+    buggy_cmd: "sh -c 'trap \"defects4rest checkout -p signal-cli-rest-api -i 387 --buggy --clean\" EXIT TERM INT; defects4rest checkout -p signal-cli-rest-api -i 387 --buggy; while :; do sleep 1; done'"
+    patched_cmd: "sh -c 'trap \"defects4rest checkout -p signal-cli-rest-api -i 387 --patched --clean\" EXIT TERM INT; defects4rest checkout -p signal-cli-rest-api -i 387 --patched; while :; do sleep 1; done'"
+    settings:
+      correlate: true
+      extra_oracles: [lifecycle]
+      fixed_params: {number: "${SIGNAL_NUMBER:-+10000000000}"}

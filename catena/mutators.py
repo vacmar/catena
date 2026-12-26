@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 from typing import Any, Iterator
 
+from .regex_gen import from_pattern
 from .resource_pool import ResourcePool
 from .spec_parser import Operation
 
@@ -34,6 +35,10 @@ def generate(schema: Any) -> Any:
         return v
     if t == "boolean":
         return True
+    if isinstance(schema.get("pattern"), str) and t in (None, "string"):
+        v = from_pattern(schema["pattern"], schema.get("minLength", 0), schema.get("maxLength"))
+        if v is not None:  # a pattern-compliant value; unsupported regexes fall through to the old defaults
+            return v
     if fmt == "uuid":
         return UUID0
     if fmt == "date":
@@ -42,7 +47,9 @@ def generate(schema: Any) -> Any:
         return "2024-01-01T00:00:00Z"
     if fmt == "email":
         return "a@example.com"
-    return "a" * max(schema.get("minLength", 1), 1)
+    v = "a" * max(schema.get("minLength", 1), 1)
+    hi = schema.get("maxLength")
+    return v[:hi] if isinstance(hi, int) and not isinstance(hi, bool) and 0 <= hi < len(v) else v
 
 
 def _uniq(vals: list) -> list:
@@ -122,7 +129,10 @@ def out_of_order(seq: list[str]) -> list[list[str]]:
     return out
 
 
-def cross_user_headers(pool: ResourcePool, user: str) -> dict[str, str] | None:
-    """Headers carrying another user's token, or None if no other user exists."""
+def cross_user_headers(pool: ResourcePool, user: str, op: Operation | None = None) -> dict[str, str] | None:
+    """Headers carrying another user's credentials (Bearer token and custom headers), or None if no other user exists."""
+    if pool.user_headers:
+        other = pool.other_user(user)
+        return (pool.headers_for(other, op) or None) if other else None
     tok = pool.sample_cross_user_token(user)
     return {"Authorization": f"Bearer {tok}"} if tok else None

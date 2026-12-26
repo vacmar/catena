@@ -12,3 +12,8 @@ runs/*.db
 .env
 runs/
 .schemathesis/
+
+benchmarks/results/
+benchmarks/audit/
+*.DS_Store
+results/

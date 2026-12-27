@@ -187,7 +187,8 @@ def har_entries(paths: list[Path], ops: dict[str, Operation], base_url: str, t_s
             out.append({"op_id": match(req["method"], req["url"]), "status": e["response"]["status"],
                         "t_s": datetime.fromisoformat(e["startedDateTime"]).timestamp() - t_start,
                         "method": req["method"], "target": u.path + (f"?{u.query}" if u.query else ""),
-                        "body": req.get("postData", {}).get("text"), "ctype": req.get("postData", {}).get("mimeType")})
+                        "body": req.get("postData", {}).get("text"), "ctype": req.get("postData", {}).get("mimeType"),
+                        "resp": (e["response"].get("content") or {}).get("text"), "req_headers": req.get("headers") or []})
     return out
 
 

@@ -23,6 +23,8 @@ class Operation(BaseModel):
     security_declared: bool = False  # op-level or global `security` present (an empty list counts: explicit public)
     response_codes: list[str] = Field(default_factory=list)
     response_content_types: dict[str, list[str]] = Field(default_factory=dict)
+    security_op_level: bool = False  # `security` set on the operation itself (not inherited from the global default)
+    api_key_headers: list[str] = Field(default_factory=list)  # header names of apiKey schemes this op requires
 
 
 def load_spec(path: str | Path) -> dict[str, Any]:
@@ -47,9 +49,17 @@ def _resolve(node: Any, root: dict, seen: frozenset = frozenset()) -> Any:
     return node
 
 
+def header_api_key_schemes(spec: dict[str, Any]) -> dict[str, str]:
+    """{scheme name: header name} for apiKey security schemes located in a header."""
+    defs = spec.get("securityDefinitions") if "swagger" in spec else (spec.get("components") or {}).get("securitySchemes")
+    return {n: d["name"] for n, d in (defs or {}).items()
+            if isinstance(d, dict) and d.get("type") == "apiKey" and d.get("in") == "header" and d.get("name")}
+
+
 def parse_spec(spec: dict[str, Any]) -> list[Operation]:
     spec = _resolve(spec, spec)
     v2 = "swagger" in spec
+    key_hdrs = header_api_key_schemes(spec)
     ops: list[Operation] = []
     for path, item in (spec.get("paths") or {}).items():
         shared = item.get("parameters", [])
@@ -100,8 +110,11 @@ def parse_spec(spec: dict[str, Any]) -> list[Operation]:
                     response_schemas=resp,
                     security=eff_sec or [],
                     security_declared=eff_sec is not None,
+                    security_op_level="security" in op,
                     response_codes=codes,
                     response_content_types=ctypes,
+                    api_key_headers=sorted({key_hdrs[n] for req_ in (eff_sec or []) if isinstance(req_, dict)
+                                            for n in req_ if n in key_hdrs}),
                 )
             )
     return ops

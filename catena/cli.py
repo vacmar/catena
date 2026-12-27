@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+from typing import Annotated
+
 import typer
+from pydantic import SecretStr
 
 from .config import Settings
 from .dependency_graph import DependencyGraph
+from .headers import parse_header
 from .spec_parser import parse_file
 
 app = typer.Typer(help="CATENA: dependency-aware stateful API fuzzing.", no_args_is_help=True)
@@ -27,7 +31,21 @@ def fuzz(spec: str = typer.Option(None), target: str = typer.Option(None),
          budget: float = typer.Option(None, help="Time budget in seconds"),
          run_id: str = typer.Option(None, "--run-id", help="Output dir name under runs/"),
          token_a: str = typer.Option(None, "--token-a", envvar="CATENA_TOKEN_A", help="Bearer token, user A"),
-         token_b: str = typer.Option(None, "--token-b", envvar="CATENA_TOKEN_B", help="Bearer token, user B (enables cross-user swap)")):
+         token_b: str = typer.Option(None, "--token-b", envvar="CATENA_TOKEN_B", help="Bearer token, user B (enables cross-user swap)"),
+         correlate: Annotated[bool, typer.Option("--correlate/--no-correlate", envvar="CATENA_CORRELATE", help="Feed ids/usernames from 2xx bodies, Location headers and created request bodies into later path params")] = False,
+         header: Annotated[list[str] | None, typer.Option("--header", "--header-a", "-H", help="Custom header for user A, 'Name: value' (repeatable), e.g. 'X-Token: s3cret'")] = None,
+         header_b: Annotated[list[str] | None, typer.Option("--header-b", help="Custom header for user B (enables cross-user swap)")] = None,
+         header_scope: Annotated[str, typer.Option("--header-scope", help="Which operations get custom headers: all | secured (effective security non-empty) | op-level (security set on the operation itself)")] = "all",
+         base_path: Annotated[str, typer.Option("--base-path", help="'' = use --target as given (default); 'auto' = reconcile with the spec's servers/basePath (adds or de-duplicates e.g. /rest); or an explicit prefix such as /rest")] = "",
+         adopt_created_auth: Annotated[bool, typer.Option("--adopt-created-auth/--no-adopt-created-auth", envvar="CATENA_ADOPT_CREATED_AUTH", help="After a 2xx POST creation, authenticate later secured operations (per --header-scope) with the credentials in its request body")] = False,
+         adopt_map: Annotated[list[str] | None, typer.Option("--adopt-map", help="Header=body-field override for adoption (repeatable), e.g. X-User=name")] = None,
+         advisor: Annotated[bool, typer.Option("--advisor/--no-advisor", envvar="CATENA_ADVISOR_ENABLED", help="Opt-in schema-validated LLM advice on 400/422/403 (uses CATENA_SLM_BASE_URL / CATENA_SLM_MODEL)")] = False,
+         oracle: Annotated[list[str] | None, typer.Option("--oracle", help="Opt-in oracle (repeatable): lifecycle | consistency")] = None,
+         slow_ms: Annotated[int, typer.Option("--slow-ms", help="Lifecycle oracle: flag a successful delete slower than this (0 = off)")] = 0,
+         blocked_policy: Annotated[str, typer.Option("--blocked-policy", help="report (default): list blocked responses; exclude: also drop findings on them")] = "report",
+         blocked_pattern: Annotated[list[str] | None, typer.Option("--blocked-pattern", help="Extra regex marking a response as a missing external prerequisite")] = None,
+         param: Annotated[list[str] | None, typer.Option("--param", help="Fixed path parameter NAME=VALUE (repeatable), e.g. number=+4912345")] = None,
+         no_header_op: Annotated[list[str] | None, typer.Option("--no-header-op", help="operationId that never gets custom headers (repeatable), e.g. createUser")] = None):
     """Build the dependency graph, then run ordered sequences against the target."""
     from .fuzz_core import run_fuzz
 
@@ -37,6 +55,42 @@ def fuzz(spec: str = typer.Option(None), target: str = typer.Option(None),
             s.seeds = [int(x) for x in seeds.split(",") if x.strip()]
         except ValueError:
             raise typer.BadParameter("seeds must be comma-separated integers")
+    for opt, attr in ((header, "custom_headers"), (header_b, "custom_headers_b")):
+        try:
+            setattr(s, attr, {**getattr(s, attr), **{k: SecretStr(v) for k, v in map(parse_header, opt or [])}})
+        except ValueError as e:
+            raise typer.BadParameter(str(e))
+    if correlate:
+        s.correlate = True
+    if header_scope not in ("all", "secured", "op-level"):
+        raise typer.BadParameter("header-scope must be all, secured or op-level")
+    s.header_scope = header_scope  # type: ignore[assignment]
+    if adopt_created_auth:
+        s.adopt_created_auth = True
+    if adopt_map:
+        pairs = [m.partition("=") for m in adopt_map]
+        if any(sep != "=" or not a.strip() or not b.strip() for a, sep, b in pairs):
+            raise typer.BadParameter("--adopt-map expects Header=field")
+        s.adopt_map = {**s.adopt_map, **{a.strip(): b.strip() for a, _, b in pairs}}
+    if advisor:
+        s.advisor_enabled = True
+    if bad := [o for o in oracle or [] if o not in ("lifecycle", "consistency")]:
+        raise typer.BadParameter(f"unknown oracle(s): {bad}")
+    if oracle:
+        s.extra_oracles = list(dict.fromkeys(oracle))
+    if slow_ms:
+        s.lifecycle_slow_ms = slow_ms
+    if blocked_policy not in ("report", "exclude"):
+        raise typer.BadParameter("blocked-policy must be report or exclude")
+    s.blocked_policy = blocked_policy  # type: ignore[assignment]
+    s.blocked_patterns = [*s.blocked_patterns, *(blocked_pattern or [])]
+    pairs = [p.partition("=") for p in param or []]
+    if any(sep != "=" or not a.strip() for a, sep, _ in pairs):
+        raise typer.BadParameter("--param expects NAME=VALUE")
+    s.fixed_params = {**s.fixed_params, **{a.strip(): b for a, _, b in pairs}}
+    if base_path:
+        s.base_path = base_path
+    s.header_skip_ops = list(no_header_op or [])
     g = DependencyGraph(parse_file(s.spec_path), use_semantic=semantic)
     for a, b, d in g.graph.edges(data=True):
         typer.echo(f"{a} -> {b} [{d['kind']}]")

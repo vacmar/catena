@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+from collections.abc import Iterable
 from typing import Any
 
 from pydantic import BaseModel
@@ -241,13 +242,25 @@ def auth_cross_user(recs: list[TraceRecord], ops: Ops, security_aware: bool = Fa
     return out
 
 
-def run_oracles(recs: list[TraceRecord], ops: Ops, security_aware: bool | None = None) -> list[Finding]:
-    """security_aware=None: on when the spec declares security anywhere; off keeps the old auth behavior."""
+def run_oracles(recs: list[TraceRecord], ops: Ops, security_aware: bool | None = None,
+                extra: Iterable[str] = (), slow_ms: float = 0) -> list[Finding]:
+    """security_aware=None: on when the spec declares security anywhere; off keeps the old auth behavior.
+
+    extra: opt-in oracles by name: "lifecycle" (create -> delete) and "consistency" (cross-field / localization)."""
+    from . import oracles_ext as ext
+
+    chosen = set(extra)
+    if unknown := chosen - {"lifecycle", "consistency"}:
+        raise ValueError(f"unknown oracle(s): {sorted(unknown)}")
     if security_aware is None:
         security_aware = any(o.security_declared for o in ops.values())
     seen: dict[str, Finding] = {}
-    for fn in (l1_crash, l2_conformance, l3_metamorphic, l4_filter,
-               lambda r, o: auth_cross_user(r, o, security_aware)):
+    fns = [l1_crash, l2_conformance, l3_metamorphic, l4_filter, lambda r, o: auth_cross_user(r, o, security_aware)]
+    if "lifecycle" in chosen:
+        fns.append(lambda r, o: ext.lifecycle(r, o, slow_ms))
+    if "consistency" in chosen:
+        fns.append(ext.consistency)
+    for fn in fns:
         for f in fn(recs, ops):
             seen.setdefault(f.fingerprint, f)
     return sorted(seen.values(), key=lambda f: (f.layer, f.trace_indices[-1]))

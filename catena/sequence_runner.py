@@ -10,6 +10,7 @@ import httpx
 import networkx as nx
 from pydantic import BaseModel
 
+from .advisor import Advisor
 from .dependency_graph import DependencyGraph, _resource
 from .error_repair import RepairEngine
 from .mutators import cross_user_headers, generate, mutate_body
@@ -33,6 +34,8 @@ class TraceRecord(BaseModel):
     elapsed_ms: float = 0.0
     resp_content_type: str | None = None
     t_s: float = 0.0  # seconds since runner start
+    adopted_step: int | None = None  # step of the creation whose credentials this request carried (adoption mode)
+    location: str | None = None  # response Location header (kept for correlation-aware minimization)
 
 
 PHASE = {"POST": 0, "PUT": 1, "PATCH": 1, "GET": 2, "DELETE": 3}
@@ -57,8 +60,9 @@ def plan_sequences(graph: DependencyGraph, seeds: list[int]) -> list[list[str]]:
 
 class SequenceRunner:
     def __init__(self, client: httpx.AsyncClient, graph: DependencyGraph,
-                 pool: ResourcePool | None = None, repair: RepairEngine | None = None, sink=None):
-        self.client, self.graph, self.sink = client, graph, sink
+                 pool: ResourcePool | None = None, repair: RepairEngine | None = None, sink=None,
+                 advisor: Advisor | None = None):
+        self.client, self.graph, self.sink, self.advisor = client, graph, sink, advisor
         self.t0 = time.perf_counter()
         self.pool = pool or ResourcePool()
         self.repair = repair or RepairEngine()
@@ -68,7 +72,7 @@ class SequenceRunner:
         op = self.graph.ops[op_id]
         pp = {p: "0" for p in op.path_params}
         pp.update(self.pool.resolve_refs(op))
-        body = generate(op.request_schema) if op.request_schema else None
+        body = generate(self.repair.schema_for(op)) if op.request_schema else None
         if isinstance(body, dict):
             for k in body:
                 if k.lower().endswith("id") and (v := self.pool.lookup(k)) is not None:
@@ -80,7 +84,7 @@ class SequenceRunner:
                 if (isinstance(v, str) and not k.lower().endswith("id") and not {"enum", "format"} & set(ps)
                         and len(v) + 4 <= ps.get("maxLength", 10**9)):
                     body[k] = v + "-upd"
-        return {"path_params": pp, "query": {}, "body": body, "headers": self.pool.headers_for(user)}
+        return {"path_params": pp, "query": {}, "body": body, "headers": self.pool.headers_for(user, op)}
 
     async def _call(self, op_id: str, req: dict, user: str, mutation: str | None = None,
                     repair: bool = True) -> list[TraceRecord]:
@@ -91,41 +95,68 @@ class SequenceRunner:
             url = op.path
             for k, v in req["path_params"].items():
                 url = url.replace("{" + k + "}", quote(str(v), safe=""))
-            t0, status, resp, err, ctype = time.perf_counter(), None, None, None, None
+            t0, status, resp, err, ctype, loc = time.perf_counter(), None, None, None, None, None
             try:
                 r = await self.client.request(op.method, url, params=req["query"] or None,
                                               json=req["body"] if req["body"] is not None else None,
                                               headers=req["headers"])
                 status = r.status_code
                 ctype = r.headers.get("content-type")
+                loc = r.headers.get("location")
                 try:
                     resp = r.json()
                 except ValueError:
                     resp = r.text
             except httpx.HTTPError as e:
                 err = f"{type(e).__name__}: {e}"
+            adopted_step = self.pool.adopted_step_for(user, req["headers"]) if self.pool.adopt_auth else None
+            if status is not None and 200 <= status < 300:  # before the trace copy, so echoed credentials are scrubbed
+                self.pool.adopt(op, status, req["body"], user, self.step + 1)
             self.step += 1
             recs.append(TraceRecord(step=self.step, user=user, op_id=op_id, method=op.method, url=url,
-                                    request=req, status=status, response=resp, error=err, repaired=repaired,
+                                    request={**req, "body": self.pool.mask_request_body(req["body"]),
+                                             "headers": self.pool.redact(req["headers"])},
+                                    status=status, response=self.pool.scrub_response(resp), error=err, repaired=repaired,
+                                    adopted_step=adopted_step,
                                     mutation=mutation, elapsed_ms=(time.perf_counter() - t0) * 1000,
-                                    resp_content_type=ctype, t_s=time.perf_counter() - self.t0))
+                                    resp_content_type=ctype, t_s=time.perf_counter() - self.t0,
+                                    location=loc))
             if self.sink:
                 self.sink(recs[-1])
+            if self.advisor:
+                self.advisor.observe(recs[-1])
             if status is None:
                 break
             if 200 <= status < 300:
-                self.pool.record_response(op, status, resp, user)
+                self.pool.record_response(op, status, resp, user, location=loc, request_body=req["body"])
                 if isinstance(resp, (dict, list)):
                     self.graph.add_runtime_edges_from_response(op_id, resp)
                 break
-            if not repair or status not in (400, 422):
+            if not repair or status not in (400, 422, 403):
                 break
-            fixed = self.repair.repair(op, req["body"], status, resp)
-            if fixed is None:
+            new = self._next_request(op, req, user, status, resp)
+            if new is None:
                 break
-            req = {**req, "body": fixed}
-            repaired = True
+            req, repaired = new, True
         return recs
+
+    def _next_request(self, op, req: dict, user: str, status: int, resp: Any) -> dict | None:
+        """Deterministic repair first; only if it has nothing, the optional advisor (validated, bounded)."""
+        fixed = self.repair.repair(op, req["body"], status, resp) if status in (400, 422) else None
+        if fixed is not None:
+            return {**req, "body": fixed}
+        if not self.advisor:
+            return None
+        adv = self.advisor.advise(op, req["body"], status, resp, self.pool, self.graph.ops)
+        if adv is None:
+            return None
+        body = {**req["body"], **adv.body_patch} if isinstance(req["body"], dict) and adv.body_patch else req["body"]
+        if adv.adopt_map:
+            self.pool.adopt_map.update(adv.adopt_map)
+        headers = self.pool.headers_for(user, op) if adv.adopt_map else req["headers"]
+        if body == req["body"] and headers == req["headers"]:
+            return None
+        return {**req, "body": body, "headers": headers}
 
     async def run_sequence(self, seq: list[str], user: str = "default") -> list[TraceRecord]:
         recs: list[TraceRecord] = []
@@ -140,7 +171,7 @@ class SequenceRunner:
         op, base = self.graph.ops[last], self.build_request(last, user)
         for name, body in mutate_body(op, base["body"]):
             recs += await self._call(last, {**base, "body": body}, user, mutation=name, repair=False)
-        hdrs = cross_user_headers(self.pool, user)
+        hdrs = cross_user_headers(self.pool, user, op)
         if hdrs:
             recs += await self._call(last, {**base, "headers": hdrs}, user, mutation="cross_user_token", repair=False)
         return recs
